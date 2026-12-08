@@ -1607,8 +1607,11 @@ static void bap_stream_state_changed(struct bt_bap_stream *stream)
 		bap_stream_update_io_links(stream);
 		break;
 	case BT_ASCS_ASE_STATE_DISABLING:
-		/* As client, we detach after Receiver Stop Ready */
-		if (!stream->client)
+		/* The CIS may be terminated only after Receiver Stop Ready
+		 * (BAP v1.0.2, 5.6.5.1), so an established IO is detached
+		 * when back to QOS. As client, also a connecting one is.
+		 */
+		if (!stream->client && stream->io && stream->io->connecting)
 			bap_stream_io_detach(stream);
 		break;
 	case BT_ASCS_ASE_STATE_QOS:
@@ -1649,10 +1652,13 @@ static void bap_stream_state_changed(struct bt_bap_stream *stream)
 		/* Client may terminate CIS after Receiver Stop Ready completes
 		 * successfully (BAP v1.0.2, 5.6.5.1). Do it when back to QOS.
 		 * Ensure IO is detached also if CIS was not yet established.
+		 * When Streaming, the CIS was established, so a connecting
+		 * IO has been created to replace it and shall be kept.
 		 */
 		if (stream->client) {
 			bt_bap_stream_stop(stream, NULL, NULL);
-			if (stream->io)
+			if (stream->io && stream->old_state ==
+						BT_ASCS_ASE_STATE_ENABLING)
 				stream->io->connecting = false;
 		}
 		break;

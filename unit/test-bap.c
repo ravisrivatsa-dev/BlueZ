@@ -5068,6 +5068,91 @@ static void test_usr_scc_disable_link(void)
 			&cfg_disable_link, SCC_DISABLE_LINK);
 }
 
+static void state_disable_cis(struct bt_bap_stream *stream,
+					uint8_t old_state, uint8_t new_state,
+					void *user_data)
+{
+	struct test_data *data = user_data;
+	char buf;
+	int fds[2];
+	int err;
+
+	if (bt_bap_stream_get_dir(stream) != BT_BAP_SOURCE) {
+		/* Once both ASEs are streaming the CIS is established */
+		if (new_state == BT_BAP_STREAM_STATE_STREAMING) {
+			g_assert(bt_bap_stream_io_connecting(stream,
+						data->fds[0][0]) == 0);
+			g_assert(bt_bap_stream_set_io(stream,
+							data->fds[0][0]));
+		}
+		return;
+	}
+
+	switch (new_state) {
+	case BT_BAP_STREAM_STATE_ENABLING:
+		err = socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+									fds);
+		g_assert(err == 0);
+		g_assert(bt_bap_stream_io_connecting(stream, fds[0]) == 0);
+		data->fds[0][0] = fds[0];
+		data->fds[0][1] = fds[1];
+		break;
+	case BT_BAP_STREAM_STATE_DISABLING:
+		/* The CIS shall remain until Receiver Stop Ready */
+		err = recv(data->fds[0][1], &buf, 1, MSG_DONTWAIT | MSG_PEEK);
+		g_assert(err < 0 && errno == EAGAIN);
+		break;
+	case BT_BAP_STREAM_STATE_QOS:
+		if (old_state != BT_BAP_STREAM_STATE_DISABLING)
+			return;
+
+		/* Receiver Stop Ready completed, the CIS can be terminated */
+		err = recv(data->fds[0][1], &buf, 1, MSG_DONTWAIT | MSG_PEEK);
+		g_assert(err == 0);
+		break;
+	}
+}
+
+static struct test_config cfg_disable_cis = {
+	.cc = LC3_CONFIG_16_2,
+	.qos = LC3_QOS_16_2_1,
+	.snk = true,
+	.src = true,
+	.state_func = state_disable_cis,
+};
+
+/* Sink and Source ASE configured for the same CIS and both streaming are
+ * disabled together. The Sink ASE goes to QoS Configured and the Source ASE
+ * to Disabling, and the CIS has to be kept until Receiver Stop Ready.
+ */
+#define SCC_DISABLE_CIS \
+	DISC_SRC_ASE_LC3, \
+	SCC_SNK(LC3_CONFIG_16_2_DATA), \
+	SCC_SRC(LC3_CONFIG_16_2_DATA), \
+	QOS_SNK(QOS_16_2_1_DATA), \
+	QOS_SRC(QOS_16_2_1_DATA), \
+	SRC_ENABLE, \
+	SRC_START, \
+	ENABLE_ASE(SNK_ID(0)), \
+	SNK_ENABLE_NOTIFY(0, 0), \
+	SNK_START_NOTIFY(0, 0), \
+	IOV_DATA(DISABLE_PDU(2), SNK_ID(0), SRC_ID(0)), \
+	IOV_DATA(0x1b, CP_HND, 0x05, 0x02, SNK_ID(0), 0x00, 0x00, \
+			SRC_ID(0), 0x00, 0x00), \
+	QOS_SNK_NOTIFY(0, 0, QOS_16_2_1_DATA), \
+	SRC_DISABLE_NOTIFY(0, 0), \
+	IOV_DATA(0x52, CP_HND, 0x06, 0x01, SRC_ID(0)), \
+	ASE_CP_RSP(0x06, SRC_ID(0), 0x00, 0x00), \
+	QOS_SRC_NOTIFY(0, 0, QOS_16_2_1_DATA)
+
+static void test_usr_scc_disable_cis(void)
+{
+	define_test("BAP/USR/SCC/BLUEZ-6 [USR Disable both ASEs of a shared "
+			"CIS]",
+			test_setup_server, test_server_state,
+			&cfg_disable_cis, SCC_DISABLE_CIS);
+}
+
 static struct test_config str_snk_ac2_8_1_1 = {
 	.cc = LC3_CONFIG_8_1_AC(1),
 	.qos = LC3_QOS_8_1_1_AC(1),
@@ -7933,6 +8018,7 @@ static void test_scc(void)
 	test_usr_scc_release_cis();
 	test_usr_scc_switch_cis();
 	test_usr_scc_disable_link();
+	test_usr_scc_disable_cis();
 	test_scc_metadata();
 	test_str_1_1_1_lc3();
 }
@@ -10027,6 +10113,25 @@ static void test_bsrc_str(void)
 
 #define STR_AC3		DISC_AC3, STR_SNK_SRC_STREAMING_LC3(0, 0, 0x1, 0x1)
 
+/* Both ASEs of the CIS are disabled. The Sink ASE goes to QoS Configured
+ * and the server disconnects the CIS before notifying the Source ASE
+ * as Disabling. The ASEs are enabled again once both are in QoS
+ * Configured.
+ */
+#define STR_AC3_CIS_LOSS \
+	STR_AC3, \
+	IOV_DATA(DISABLE_PDU(2), SNK_ID(0), SRC_ID(0)), \
+	IOV_DATA(0x1b, CP_HND, 0x05, 0x02, SNK_ID(0), 0x00, 0x00, \
+			SRC_ID(0), 0x00, 0x00), \
+	QOS_SNK_NOTIFY(0, 0, QOS_SRC_8_1_1_DATA), \
+	SRC_DISABLE_NOTIFY(0, 0), \
+	IOV_DATA(0x52, CP_HND, 0x06, 0x01, SRC_ID(0)), \
+	ASE_CP_RSP(0x06, SRC_ID(0), 0x00, 0x00), \
+	QOS_SRC_NOTIFY(0, 0, QOS_SRC_8_1_1_DATA), \
+	ENABLE_ASE2(SRC_ID(0), SNK_ID(0)), \
+	SRC_ENABLE_NOTIFY(0, 0), \
+	SNK_ENABLE_NOTIFY(0, 0)
+
 #define STR_SNK_SRC_QOS(cis1, cis2, challoc1, challoc2, codec_id...) \
 	SCC_ASE2(SNK_ID(0), SRC_ID(0), challoc1, challoc2, codec_id), \
 	SCC_SNK_NOTIFY(0, STR_SCC_DATA(challoc1, codec_id)), \
@@ -10273,6 +10378,19 @@ static struct test_config cfg_str_ac3_cancel_wait_member = {
 	.src_locations = { 0x1, -1 },
 	.qos = LC3_QOS_8_1_1,
 	.cancel = CANCEL_WAIT_MEMBER,
+};
+
+static void streaming_ucl_cis_loss_state(struct bt_bap_stream *stream,
+					uint8_t old_state, uint8_t new_state,
+					void *user_data);
+
+static struct test_config cfg_str_ac3_cis_loss = {
+	.snk = true,
+	.src = true,
+	.snk_locations = { 0x1, -1 },
+	.src_locations = { 0x1, -1 },
+	.qos = LC3_QOS_8_1_1,
+	.state_func = streaming_ucl_cis_loss_state,
 };
 
 static struct test_config cfg_str_ac5 = {
@@ -10752,6 +10870,80 @@ static void streaming_ucl_state(struct bt_bap_stream *stream,
 	}
 }
 
+static bool cis_loss_disabled;
+
+static void streaming_ucl_cis_loss_check(struct bt_bap_stream *stream,
+						struct test_data *data)
+{
+	int fd = -1;
+
+	/* The CIS recreated after the loss is yet to be connected */
+	if (!bt_bap_stream_io_is_connecting(stream, &fd) ||
+					fd != data->fds[0][0] ||
+					bt_bap_stream_get_io(stream))
+		FAIL_TEST();
+}
+
+static void streaming_ucl_cis_loss_state(struct bt_bap_stream *stream,
+					uint8_t old_state, uint8_t new_state,
+					void *user_data)
+{
+	struct test_data *data = user_data;
+	int err;
+
+	if (old_state == BT_BAP_STREAM_STATE_IDLE)
+		cis_loss_disabled = false;
+
+	if (!cis_loss_disabled) {
+		if (new_state != BT_BAP_STREAM_STATE_STREAMING) {
+			streaming_ucl_state(stream, old_state, new_state,
+								data);
+			return;
+		}
+
+		if (--data->id)
+			return;
+
+		cis_loss_disabled = true;
+		stream = queue_find(data->streams, match_stream_dir,
+						UINT_TO_PTR(BT_BAP_SINK));
+		g_assert(bt_bap_stream_disable(stream, true, NULL, NULL));
+		return;
+	}
+
+	tester_debug("stream %p state %d -> %d", stream, old_state, new_state);
+
+	switch (new_state) {
+	case BT_BAP_STREAM_STATE_QOS:
+		if (bt_bap_stream_get_dir(stream) == BT_BAP_SOURCE) {
+			streaming_ucl_cis_loss_check(stream, data);
+			g_assert(bt_bap_stream_enable(stream, true, NULL, NULL,
+								NULL));
+			break;
+		}
+
+		/* The server disconnects the CIS while the Source ASE is
+		 * still streaming, then the CIS is recreated deferred as
+		 * the Sink ASE is in QoS Configured.
+		 */
+		close(data->fds[0][1]);
+		g_assert(bt_bap_stream_io_connecting(stream, -1) == 0);
+		close(data->fds[0][0]);
+
+		err = socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+								data->fds[0]);
+		g_assert(err == 0);
+		g_assert(bt_bap_stream_io_connecting(stream,
+						data->fds[0][0]) == 0);
+		break;
+	case BT_BAP_STREAM_STATE_ENABLING:
+		streaming_ucl_cis_loss_check(stream, data);
+		if (++data->enabled == queue_length(data->streams))
+			tester_test_passed();
+		break;
+	}
+}
+
 static void test_select_cb(struct bt_bap_pac *pac, int err,
 			struct iovec *caps, struct iovec *metadata,
 			struct bt_bap_qos *qos, void *user_data)
@@ -10923,7 +11115,8 @@ static void test_select(const void *user_data)
 
 	bt_bap_ready_register(data->bap, bap_select_ready, data, NULL);
 
-	bt_bap_state_register(data->bap, streaming_ucl_state, NULL, data, NULL);
+	bt_bap_state_register(data->bap, data->cfg->state_func ? :
+				streaming_ucl_state, NULL, data, NULL);
 
 	bt_bap_attach(data->bap, data->client);
 }
@@ -11031,6 +11224,9 @@ static void test_ucl_str(void)
 	define_test("BAP/UCL/STR/BLUEZ-6 [UCL, AC 3, Cancel Enable member "
 		"waiting]", test_setup, test_select,
 		&cfg_str_ac3_cancel_wait_member, STR_AC3);
+	define_test("BAP/UCL/STR/BLUEZ-7 [UCL, AC 3, Enable after CIS loss "
+		"on Disable]", test_setup, test_select,
+		&cfg_str_ac3_cis_loss, STR_AC3_CIS_LOSS);
 	define_test("BAP/UCL/STR/BV-550-C [UCL, AC 5, Generic, QoS, QoS]",
 		test_setup, test_select, &cfg_str_ac5, STR_AC5);
 	define_test("BAP/UCL/STR/BV-551-C [UCL, AC 7(i), Generic, QoS, QoS]",
